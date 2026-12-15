@@ -81,4 +81,12 @@ class Campaign extends Model
     {
         return $this->postback_frequency === 'hour' ? $this->postback_count / 60 : (float) $this->postback_count;
     }
+
+    /**
+     * Crédito ao iniciar ou retomar, para o primeiro postback sair já no primeiro minuto mesmo em ritmo por hora.
+     */
+    public function startingDispatchCredit(): float
+    {
+        return $this->postbacksPerMinute() < 1 ? 1.0 : 0.0;
+    }
 }

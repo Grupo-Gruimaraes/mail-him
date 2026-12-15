@@ -188,6 +188,26 @@ class CampaignPostbackSchedulingTest extends TestCase
         Queue::assertPushed(SendLeadPostback::class, 1);
     }
 
+    public function test_first_postback_goes_out_right_after_start_even_with_hourly_rate(): void
+    {
+        Queue::fake();
+        $campaign = $this->campaign();
+
+        $this->start($campaign, ['postback_frequency' => 'hour', 'postback_count' => 1]);
+        $this->artisan('campaigns:dispatch-postbacks');
+        Queue::assertPushed(SendLeadPostback::class, 1);
+
+        $this->artisan('campaigns:dispatch-postbacks');
+        Queue::assertPushed(SendLeadPostback::class, 1);
+
+        $this->post('/campaigns-pause/' . $campaign->id);
+        $this->post('/campaigns-resume/' . $campaign->id);
+        $this->artisan('campaigns:dispatch-postbacks');
+        Queue::assertPushed(SendLeadPostback::class, 2);
+
+        $this->assertSame(0.0, (new Campaign(['postback_frequency' => 'minute', 'postback_count' => 2]))->startingDispatchCredit());
+    }
+
     public function test_dispatcher_respects_start_and_end(): void
     {
         Queue::fake();
