@@ -81,25 +81,33 @@ class CampaignPostbackSchedulingTest extends TestCase
         $this->assertSame(Campaign::WAITING, $campaign->fresh()->sendState);
     }
 
-    public function test_start_saves_custom_daily_window(): void
-    {
-        $campaign = $this->campaign();
-
-        $this->start($campaign, ['daily_start_time' => '08:00', 'daily_end_time' => '23:00'])->assertRedirect(route('campaigns.index'));
-
-        $campaign->refresh();
-        $this->assertSame('08:00', substr($campaign->daily_start_time, 0, 5));
-        $this->assertSame('23:00', substr($campaign->daily_end_time, 0, 5));
-    }
-
     public function test_daily_window_needs_two_different_times(): void
     {
         $campaign = $this->campaign();
 
-        $this->start($campaign, ['daily_start_time' => '08:00'])->assertSessionHasErrors('daily_end_time');
-        $this->start($campaign, ['daily_start_time' => '08:00', 'daily_end_time' => '08:00'])->assertSessionHasErrors('daily_end_time');
+        $this->start($campaign, ['daily_windows' => [['start' => '08:00', 'end' => '']]])->assertSessionHasErrors('daily_windows.0.end');
+        $this->start($campaign, ['daily_windows' => [['start' => '08:00', 'end' => '12:00'], ['start' => '18:00', 'end' => '18:00']]])
+            ->assertSessionHasErrors('daily_windows.1.end');
 
         $this->assertSame(Campaign::WAITING, $campaign->fresh()->sendState);
+    }
+
+    public function test_start_saves_several_daily_windows(): void
+    {
+        $campaign = $this->campaign();
+
+        $this->start($campaign, ['daily_windows' => [
+            ['start' => '18:00', 'end' => '23:00'],
+            ['start' => '', 'end' => ''],
+            ['start' => '08:00', 'end' => '12:00'],
+        ]])->assertSessionHasNoErrors();
+
+        $campaign->refresh();
+        $this->assertSame([['start' => '08:00', 'end' => '12:00'], ['start' => '18:00', 'end' => '23:00']], $campaign->daily_windows);
+        $this->get(route('campaigns.index'))->assertSee('Faixas diárias')->assertSee('08:00 às 12:00 e 18:00 às 23:00');
+
+        $this->start($campaign, ['daily_windows' => [['start' => '', 'end' => '']]]);
+        $this->assertNull($campaign->fresh()->daily_windows);
     }
 
     public function test_dispatcher_only_sends_inside_the_daily_window(): void
@@ -107,7 +115,7 @@ class CampaignPostbackSchedulingTest extends TestCase
         Queue::fake();
         $campaign = $this->campaign([
             'sendState' => Campaign::SENDING, 'postback_frequency' => 'minute', 'postback_count' => 2,
-            'daily_start_time' => '08:00', 'daily_end_time' => '23:00',
+            'daily_windows' => [['start' => '08:00', 'end' => '23:00']],
         ]);
 
         Carbon::setTestNow('2026-11-03 05:30:00'); // 02:30 em Brasília
@@ -122,7 +130,7 @@ class CampaignPostbackSchedulingTest extends TestCase
 
     public function test_daily_window_can_cross_midnight(): void
     {
-        $campaign = new Campaign(['daily_start_time' => '22:00:00', 'daily_end_time' => '06:00:00']);
+        $campaign = new Campaign(['daily_windows' => [['start' => '22:00', 'end' => '06:00']]]);
 
         $this->assertTrue($campaign->withinDailyWindow(Carbon::parse('2026-11-04 02:30:00'))); // 23:30 em Brasília
         $this->assertTrue($campaign->withinDailyWindow(Carbon::parse('2026-11-04 08:59:00'))); // 05:59
@@ -130,11 +138,23 @@ class CampaignPostbackSchedulingTest extends TestCase
         $this->assertFalse($campaign->withinDailyWindow(Carbon::parse('2026-11-04 15:00:00'))); // 12:00
     }
 
+    public function test_dispatcher_respects_every_daily_window(): void
+    {
+        $campaign = new Campaign(['daily_windows' => [['start' => '08:00', 'end' => '12:00'], ['start' => '18:00', 'end' => '23:00']]]);
+
+        $this->assertFalse($campaign->withinDailyWindow(Carbon::parse('2026-11-04 10:59:00'))); // 07:59 em Brasília
+        $this->assertTrue($campaign->withinDailyWindow(Carbon::parse('2026-11-04 13:00:00'))); // 10:00
+        $this->assertFalse($campaign->withinDailyWindow(Carbon::parse('2026-11-04 15:00:00'))); // 12:00
+        $this->assertFalse($campaign->withinDailyWindow(Carbon::parse('2026-11-04 19:00:00'))); // 16:00
+        $this->assertTrue($campaign->withinDailyWindow(Carbon::parse('2026-11-04 21:00:00'))); // 18:00
+        $this->assertFalse($campaign->withinDailyWindow(Carbon::parse('2026-11-05 02:00:00'))); // 23:00
+    }
+
     public function test_queued_postback_outside_daily_window_goes_back_to_pending(): void
     {
         Http::fake();
         Carbon::setTestNow('2026-11-03 05:30:00'); // 02:30 em Brasília
-        $campaign = $this->campaign(['sendState' => Campaign::SENDING, 'daily_start_time' => '08:00', 'daily_end_time' => '23:00'], 1);
+        $campaign = $this->campaign(['sendState' => Campaign::SENDING, 'daily_windows' => [['start' => '08:00', 'end' => '23:00']]], 1);
         $lead = $campaign->leads()->first();
         $lead->update(['postback_status' => 'queued', 'queued_at' => now()]);
 
@@ -255,7 +275,7 @@ class CampaignPostbackSchedulingTest extends TestCase
         Carbon::setTestNow('2026-10-31 15:00:00');
         $campaign = $this->campaign([
             'sendState' => Campaign::SENDING, 'postback_frequency' => 'hour', 'postback_count' => 120,
-            'daily_start_time' => '08:00', 'daily_end_time' => '10:00',
+            'daily_windows' => [['start' => '08:00', 'end' => '10:00']],
         ], 3);
         $leads = $campaign->leads()->orderBy('id')->get();
         $leads[0]->update(['postback_status' => 'sent', 'sent_at' => now()->subMinutes(30)]);

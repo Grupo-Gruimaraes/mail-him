@@ -18,7 +18,7 @@ class Campaign extends Model
     protected $fillable = [
         'name', 'totalLeads', 'isProcessing', 'sendState', 'status', 'sendedLeads', 'processedLeadsCount',
         'webhook_url', 'postback_frequency', 'postback_count', 'starts_at', 'ends_at', 'dispatch_credit',
-        'daily_start_time', 'daily_end_time',
+        'daily_windows',
     ];
 
     protected $casts = [
@@ -26,6 +26,7 @@ class Campaign extends Model
         'starts_at' => 'datetime',
         'ends_at' => 'datetime',
         'dispatch_credit' => 'float',
+        'daily_windows' => 'array',
     ];
 
 
@@ -44,11 +45,11 @@ class Campaign extends Model
 
     public function hasDailyWindow(): bool
     {
-        return $this->daily_start_time && $this->daily_end_time;
+        return !empty($this->daily_windows);
     }
 
     /**
-     * Se o horário (no fuso de exibição) está dentro da faixa diária. Aceita faixa que passa da meia-noite.
+     * Se o horário (no fuso de exibição) está dentro de alguma faixa diária. Aceita faixa que passa da meia-noite.
      */
     public function withinDailyWindow(?Carbon $at = null): bool
     {
@@ -57,10 +58,23 @@ class Campaign extends Model
         }
 
         $time = ($at ?? now())->copy()->setTimezone(config('app.display_timezone'))->format('H:i');
-        $start = substr($this->daily_start_time, 0, 5);
-        $end = substr($this->daily_end_time, 0, 5);
 
-        return $start < $end ? $time >= $start && $time < $end : $time >= $start || $time < $end;
+        foreach ($this->daily_windows as ['start' => $start, 'end' => $end]) {
+            if ($start < $end ? $time >= $start && $time < $end : $time >= $start || $time < $end) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    public function dailyWindowsLabel(): string
+    {
+        $labels = array_map(fn ($w) => "{$w['start']} às {$w['end']}", $this->daily_windows ?? []);
+
+        return count($labels) > 1
+            ? implode(', ', array_slice($labels, 0, -1)).' e '.end($labels)
+            : implode('', $labels);
     }
 
     public function postbacksPerMinute(): float

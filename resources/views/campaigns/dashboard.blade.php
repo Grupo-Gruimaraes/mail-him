@@ -60,7 +60,7 @@
                                         @endif
                                         @if ($campaign->hasDailyWindow())
                                             <p class="text-gray-700 dark:text-gray-400 text-base">
-                                                Faixa diária: <span class="font-semibold">{{ substr($campaign->daily_start_time, 0, 5) }} às {{ substr($campaign->daily_end_time, 0, 5) }}</span>
+                                                {{ count($campaign->daily_windows) > 1 ? 'Faixas diárias' : 'Faixa diária' }}: <span class="font-semibold">{{ $campaign->dailyWindowsLabel() }}</span>
                                                 @if ($campaign->isActive() && !$campaign->withinDailyWindow())
                                                     <span class="text-sm text-amber-600 dark:text-amber-400">(fora do horário agora)</span>
                                                 @endif
