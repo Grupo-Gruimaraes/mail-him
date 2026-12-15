@@ -193,15 +193,16 @@ class CampaignController extends Controller
             return back()->withErrors(['campaign_id' => 'Todos os leads desta campanha já receberam o postback.'])->withInput();
         }
 
-        $campaign->update([
+        $campaign->fill([
             'postback_frequency' => $request->postback_frequency,
             'postback_count' => $request->postback_count,
             'starts_at' => $startsAt,
             'ends_at' => $endsAt,
             'daily_windows' => $dailyWindows ?: null,
-            'dispatch_credit' => 0,
             'sendState' => $startsAt?->isFuture() ? Campaign::SCHEDULED : Campaign::SENDING,
         ]);
+        $campaign->dispatch_credit = $campaign->startingDispatchCredit();
+        $campaign->save();
 
         return redirect()->route('campaigns.index')
             ->with('message', $campaign->sendState === Campaign::SCHEDULED ? 'Envio agendado.' : 'Envio iniciado.');
@@ -221,7 +222,7 @@ class CampaignController extends Controller
         if ($campaign->sendState === Campaign::PAUSED) {
             $campaign->update([
                 'sendState' => $campaign->starts_at?->isFuture() ? Campaign::SCHEDULED : Campaign::SENDING,
-                'dispatch_credit' => 0,
+                'dispatch_credit' => $campaign->startingDispatchCredit(),
             ]);
         }
 
