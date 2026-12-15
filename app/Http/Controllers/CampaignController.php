@@ -163,13 +163,23 @@ class CampaignController extends Controller
             'postback_count' => 'required|integer|min:1|max:10000',
             'starts_at' => 'nullable|date',
             'ends_at' => 'nullable|date',
-            'daily_start_time' => 'nullable|required_with:daily_end_time|date_format:H:i',
-            'daily_end_time' => 'nullable|required_with:daily_start_time|date_format:H:i|different:daily_start_time',
+            'daily_windows' => 'nullable|array|max:10',
+            'daily_windows.*' => 'array',
+            'daily_windows.*.start' => 'nullable|required_with:daily_windows.*.end|date_format:H:i',
+            'daily_windows.*.end' => 'nullable|required_with:daily_windows.*.start|date_format:H:i|different:daily_windows.*.start',
         ], [
-            'daily_start_time.required_with' => 'Informe os dois horários da faixa diária.',
-            'daily_end_time.required_with' => 'Informe os dois horários da faixa diária.',
-            'daily_end_time.different' => 'O horário final precisa ser diferente do inicial.',
+            'daily_windows.max' => 'Use no máximo 10 faixas.',
+            'daily_windows.*.start.required_with' => 'Informe os dois horários de cada faixa.',
+            'daily_windows.*.end.required_with' => 'Informe os dois horários de cada faixa.',
+            'daily_windows.*.end.different' => 'Em cada faixa, o horário final precisa ser diferente do inicial.',
         ]);
+
+        $dailyWindows = collect($request->input('daily_windows', []))
+            ->filter(fn ($w) => !empty($w['start']) && !empty($w['end']))
+            ->map(fn ($w) => ['start' => $w['start'], 'end' => $w['end']])
+            ->sortBy('start')
+            ->values()
+            ->all();
 
         $timezone = config('app.display_timezone');
         $startsAt = $request->filled('starts_at') ? Carbon::parse($request->starts_at, $timezone)->utc() : null;
@@ -188,8 +198,7 @@ class CampaignController extends Controller
             'postback_count' => $request->postback_count,
             'starts_at' => $startsAt,
             'ends_at' => $endsAt,
-            'daily_start_time' => $request->input('daily_start_time') ?: null,
-            'daily_end_time' => $request->input('daily_end_time') ?: null,
+            'daily_windows' => $dailyWindows ?: null,
             'dispatch_credit' => 0,
             'sendState' => $startsAt?->isFuture() ? Campaign::SCHEDULED : Campaign::SENDING,
         ]);
