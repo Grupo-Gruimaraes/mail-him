@@ -15,6 +15,9 @@ class Campaign extends Model
     public const ENDED = 'Encerrado';
     public const FINISHED = 'Finalizado';
 
+    // Mínimo de envios no primeiro minuto ao iniciar ou retomar, para o primeiro postback sair logo
+    public const STARTING_CREDIT = 1;
+
     protected $fillable = [
         'name', 'totalLeads', 'isProcessing', 'sendState', 'status', 'sendedLeads', 'processedLeadsCount',
         'webhook_url', 'postback_frequency', 'postback_count', 'starts_at', 'ends_at', 'dispatch_credit',
@@ -49,44 +52,48 @@ class Campaign extends Model
     }
 
     /**
-     * Se o horário (no fuso de exibição) está dentro de alguma faixa diária. Aceita faixa que passa da meia-noite.
+     * Faixa diária que vale no horário (no fuso de exibição). Aceita faixa que passa da meia-noite.
      */
-    public function withinDailyWindow(?Carbon $at = null): bool
+    public function dailyWindowAt(?Carbon $at = null): ?array
     {
-        if (!$this->hasDailyWindow()) {
-            return true;
-        }
-
         $time = ($at ?? now())->copy()->setTimezone(config('app.display_timezone'))->format('H:i');
 
-        foreach ($this->daily_windows as ['start' => $start, 'end' => $end]) {
+        foreach ($this->daily_windows ?? [] as $window) {
+            ['start' => $start, 'end' => $end] = $window;
             if ($start < $end ? $time >= $start && $time < $end : $time >= $start || $time < $end) {
-                return true;
+                return $window;
             }
         }
 
-        return false;
+        return null;
     }
 
-    public function dailyWindowsLabel(): string
+    public function withinDailyWindow(?Carbon $at = null): bool
     {
-        $labels = array_map(fn ($w) => "{$w['start']} às {$w['end']}", $this->daily_windows ?? []);
-
-        return count($labels) > 1
-            ? implode(', ', array_slice($labels, 0, -1)).' e '.end($labels)
-            : implode('', $labels);
-    }
-
-    public function postbacksPerMinute(): float
-    {
-        return $this->postback_frequency === 'hour' ? $this->postback_count / 60 : (float) $this->postback_count;
+        return !$this->hasDailyWindow() || $this->dailyWindowAt($at) !== null;
     }
 
     /**
-     * Crédito ao iniciar ou retomar, para o primeiro postback sair já no primeiro minuto mesmo em ritmo por hora.
+     * Quantidade e unidade do ritmo. Faixa sem ritmo próprio usa o da campanha.
      */
-    public function startingDispatchCredit(): float
+    public function rate(?array $window = null): array
     {
-        return $this->postbacksPerMinute() < 1 ? 1.0 : 0.0;
+        return isset($window['count'])
+            ? [(int) $window['count'], $window['frequency']]
+            : [(int) $this->postback_count, $this->postback_frequency];
+    }
+
+    public function rateLabel(?array $window = null): string
+    {
+        [$count, $frequency] = $this->rate($window);
+
+        return "{$count} por ".($frequency === 'hour' ? 'hora' : 'minuto');
+    }
+
+    public function postbacksPerMinute(?Carbon $at = null): float
+    {
+        [$count, $frequency] = $this->rate($this->dailyWindowAt($at));
+
+        return $frequency === 'hour' ? $count / 60 : (float) $count;
     }
 }

@@ -53,18 +53,23 @@
                                         <p class="text-gray-700 dark:text-gray-400 text-base">
                                             Último envio: <span class="font-semibold">{{ $campaign->last_sent_at ? Carbon\Carbon::parse($campaign->last_sent_at)->setTimezone($timezone)->format('d/m/Y H:i') : '—' }}</span>
                                         </p>
-                                        @if ($campaign->postback_count)
+                                        @if ($campaign->postback_count && !$campaign->hasDailyWindow())
                                             <p class="text-gray-700 dark:text-gray-400 text-base">
-                                                Ritmo: <span class="font-semibold">{{ $campaign->postback_count }} por {{ $campaign->postback_frequency === 'hour' ? 'hora' : 'minuto' }}</span>
+                                                Ritmo: <span class="font-semibold">{{ $campaign->rateLabel() }}</span>
                                             </p>
                                         @endif
                                         @if ($campaign->hasDailyWindow())
-                                            <p class="text-gray-700 dark:text-gray-400 text-base">
-                                                {{ count($campaign->daily_windows) > 1 ? 'Faixas diárias' : 'Faixa diária' }}: <span class="font-semibold">{{ $campaign->dailyWindowsLabel() }}</span>
+                                            <div class="text-gray-700 dark:text-gray-400 text-base">
+                                                {{ count($campaign->daily_windows) > 1 ? 'Faixas diárias' : 'Faixa diária' }}:
                                                 @if ($campaign->isActive() && !$campaign->withinDailyWindow())
                                                     <span class="text-sm text-amber-600 dark:text-amber-400">(fora do horário agora)</span>
                                                 @endif
-                                            </p>
+                                                <ul>
+                                                    @foreach ($campaign->daily_windows as $window)
+                                                        <li class="font-semibold">{{ $window['start'] }} às {{ $window['end'] }}: {{ $campaign->rateLabel($window) }}</li>
+                                                    @endforeach
+                                                </ul>
+                                            </div>
                                         @endif
                                         @if ($campaign->starts_at)
                                             <p class="text-gray-700 dark:text-gray-400 text-base">
