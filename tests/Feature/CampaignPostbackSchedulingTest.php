@@ -2,6 +2,7 @@
 
 namespace Tests\Feature;
 
+use App\Console\Commands\DispatchPostbacks;
 use App\Jobs\SendLeadPostback;
 use App\Models\Campaign;
 use App\Models\Lead;
@@ -11,6 +12,7 @@ use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Queue;
+use Illuminate\Support\Js;
 use Tests\TestCase;
 
 class CampaignPostbackSchedulingTest extends TestCase
@@ -97,35 +99,93 @@ class CampaignPostbackSchedulingTest extends TestCase
         $campaign = $this->campaign();
 
         $this->start($campaign, ['daily_windows' => [
-            ['start' => '18:00', 'end' => '23:00'],
+            ['start' => '18:00', 'end' => '23:00', 'count' => '10', 'frequency' => 'minute'],
             ['start' => '', 'end' => ''],
-            ['start' => '08:00', 'end' => '12:00'],
+            ['start' => '08:00', 'end' => '12:00', 'count' => '30', 'frequency' => 'hour'],
         ]])->assertSessionHasNoErrors();
 
         $campaign->refresh();
-        $this->assertSame([['start' => '08:00', 'end' => '12:00'], ['start' => '18:00', 'end' => '23:00']], $campaign->daily_windows);
-        $this->get(route('campaigns.index'))->assertSee('Faixas diárias')->assertSee('08:00 às 12:00 e 18:00 às 23:00');
+        $this->assertEquals([
+            ['start' => '08:00', 'end' => '12:00', 'count' => 30, 'frequency' => 'hour'],
+            ['start' => '18:00', 'end' => '23:00', 'count' => 10, 'frequency' => 'minute'],
+        ], $campaign->daily_windows);
+        $this->get(route('campaigns.index'))
+            ->assertSeeInOrder(['Faixas diárias', '08:00 às 12:00: 30 por hora', '18:00 às 23:00: 10 por minuto'])
+            ->assertDontSee('Ritmo:');
 
         $this->start($campaign, ['daily_windows' => [['start' => '', 'end' => '']]]);
         $this->assertNull($campaign->fresh()->daily_windows);
+    }
+
+    public function test_rate_is_required_in_each_window_or_in_the_campaign(): void
+    {
+        $campaign = $this->campaign();
+
+        $this->start($campaign, ['daily_windows' => [['start' => '08:00', 'end' => '12:00']]])
+            ->assertSessionHasErrors(['daily_windows.0.count', 'daily_windows.0.frequency']);
+        $this->start($campaign, ['postback_count' => ''])->assertSessionHasErrors('postback_count');
+        $this->assertSame(Campaign::WAITING, $campaign->fresh()->sendState);
+
+        $this->start($campaign, ['postback_count' => null, 'postback_frequency' => null, 'daily_windows' => [
+            ['start' => '08:00', 'end' => '12:00', 'count' => 5, 'frequency' => 'minute'],
+        ]])->assertSessionHasNoErrors();
+        $this->assertSame(Campaign::SENDING, $campaign->fresh()->sendState);
+    }
+
+    public function test_form_fills_windows_without_their_own_rate_with_the_campaign_rate(): void
+    {
+        $campaign = $this->campaign(['postback_frequency' => 'hour', 'postback_count' => 45, 'daily_windows' => [['start' => '08:00', 'end' => '12:00']]]);
+
+        $windows = Js::from([['start' => '08:00', 'end' => '12:00', 'count' => 45, 'frequency' => 'hour']]);
+
+        $this->actingAs(User::factory()->create())->get('/campaigns-postback-cron-form/' . $campaign->id)
+            ->assertOk()
+            ->assertSee("windows: {$windows}", false);
+    }
+
+    public function test_rejects_overlapping_windows(): void
+    {
+        $campaign = $this->campaign();
+        $windows = fn (array ...$times) => ['daily_windows' => array_map(
+            fn ($t) => ['start' => $t[0], 'end' => $t[1], 'count' => 1, 'frequency' => 'minute'], $times
+        )];
+
+        $this->start($campaign, $windows(['08:00', '12:00'], ['11:00', '14:00']))->assertSessionHasErrors('daily_windows');
+        $this->start($campaign, $windows(['22:00', '09:00'], ['08:00', '12:00']))->assertSessionHasErrors('daily_windows');
+        $this->start($campaign, $windows(['20:00', '02:00'], ['22:00', '23:00']))->assertSessionHasErrors('daily_windows');
+        $this->assertSame(Campaign::WAITING, $campaign->fresh()->sendState);
+
+        $this->start($campaign, $windows(['00:00', '08:00'], ['08:00', '18:00'], ['18:00', '00:00']))->assertSessionHasNoErrors();
+        $this->start($campaign, $windows(['22:00', '08:00'], ['08:00', '22:00']))->assertSessionHasNoErrors();
+    }
+
+    public function test_each_window_uses_its_own_rate(): void
+    {
+        $campaign = new Campaign(['postback_frequency' => 'minute', 'postback_count' => 7, 'daily_windows' => [
+            ['start' => '00:00', 'end' => '08:00', 'count' => 30, 'frequency' => 'hour'],
+            ['start' => '08:00', 'end' => '12:00', 'count' => 10, 'frequency' => 'minute'],
+            ['start' => '18:00', 'end' => '23:00'],
+        ]]);
+
+        $this->assertSame(0.5, $campaign->postbacksPerMinute(Carbon::parse('2026-11-04 06:00:00'))); // 03:00 em Brasília
+        $this->assertSame(10.0, $campaign->postbacksPerMinute(Carbon::parse('2026-11-04 11:00:00'))); // 08:00
+        $this->assertSame(7.0, $campaign->postbacksPerMinute(Carbon::parse('2026-11-04 22:00:00'))); // 19:00, faixa sem ritmo próprio
     }
 
     public function test_dispatcher_only_sends_inside_the_daily_window(): void
     {
         Queue::fake();
         $campaign = $this->campaign([
-            'sendState' => Campaign::SENDING, 'postback_frequency' => 'minute', 'postback_count' => 2,
+            'sendState' => Campaign::SENDING, 'postback_frequency' => 'minute', 'postback_count' => 1000,
             'daily_windows' => [['start' => '08:00', 'end' => '23:00']],
         ]);
 
         Carbon::setTestNow('2026-11-03 05:30:00'); // 02:30 em Brasília
         $this->artisan('campaigns:dispatch-postbacks');
         Queue::assertNothingPushed();
-        $this->assertSame(0.0, $campaign->fresh()->dispatch_credit);
-
         Carbon::setTestNow('2026-11-03 15:00:00'); // 12:00 em Brasília
         $this->artisan('campaigns:dispatch-postbacks');
-        Queue::assertPushed(SendLeadPostback::class, 2);
+        Queue::assertPushed(SendLeadPostback::class, 5);
     }
 
     public function test_daily_window_can_cross_midnight(): void
@@ -164,48 +224,47 @@ class CampaignPostbackSchedulingTest extends TestCase
         $this->assertSame('pending', $lead->fresh()->postback_status);
     }
 
-    public function test_dispatcher_queues_only_the_rate_of_the_minute(): void
+    public function test_dispatcher_draws_the_quantity_of_each_minute_keeping_the_average(): void
+    {
+        $draw = new \ReflectionMethod(DispatchPostbacks::class, 'drawQuantity');
+        $command = new DispatchPostbacks();
+
+        foreach ([0.5, 10.0] as $perMinute) {
+            $quantities = array_map(fn () => $draw->invoke($command, $perMinute), range(1, 20000));
+
+            $this->assertEqualsWithDelta($perMinute, array_sum($quantities) / 20000, $perMinute * 0.1);
+            $this->assertGreaterThan(3, count(array_unique($quantities)));
+        }
+    }
+
+    public function test_dispatcher_queues_only_part_of_the_leads(): void
     {
         Queue::fake();
-        $campaign = $this->campaign(['sendState' => Campaign::SENDING, 'postback_frequency' => 'minute', 'postback_count' => 2]);
+        $campaign = $this->campaign(['sendState' => Campaign::SENDING, 'postback_frequency' => 'minute', 'postback_count' => 2], 60);
 
         $this->artisan('campaigns:dispatch-postbacks')->assertSuccessful();
 
-        Queue::assertPushed(SendLeadPostback::class, 2);
-        $this->assertSame(2, $campaign->leads()->where('postback_status', 'queued')->count());
-        $this->assertSame(3, $campaign->leads()->where('postback_status', 'pending')->count());
+        $queued = $campaign->leads()->where('postback_status', 'queued')->count();
+        $this->assertLessThanOrEqual(14, $queued);
+        Queue::assertPushed(SendLeadPostback::class, $queued);
+        $this->assertSame(60 - $queued, $campaign->leads()->where('postback_status', 'pending')->count());
     }
 
-    public function test_hourly_rate_accumulates_between_minutes(): void
+    public function test_first_postback_goes_out_right_after_start_or_resume(): void
     {
         Queue::fake();
-        $this->campaign(['sendState' => Campaign::SENDING, 'postback_frequency' => 'hour', 'postback_count' => 30]);
-
-        $this->artisan('campaigns:dispatch-postbacks');
-        Queue::assertPushed(SendLeadPostback::class, 0);
-
-        $this->artisan('campaigns:dispatch-postbacks');
-        Queue::assertPushed(SendLeadPostback::class, 1);
-    }
-
-    public function test_first_postback_goes_out_right_after_start_even_with_hourly_rate(): void
-    {
-        Queue::fake();
-        $campaign = $this->campaign();
+        $campaign = $this->campaign([], 60);
 
         $this->start($campaign, ['postback_frequency' => 'hour', 'postback_count' => 1]);
         $this->artisan('campaigns:dispatch-postbacks');
-        Queue::assertPushed(SendLeadPostback::class, 1);
-
-        $this->artisan('campaigns:dispatch-postbacks');
-        Queue::assertPushed(SendLeadPostback::class, 1);
+        $queued = $campaign->leads()->where('postback_status', 'queued')->count();
+        $this->assertGreaterThanOrEqual(1, $queued);
+        $this->assertSame(0.0, $campaign->fresh()->dispatch_credit);
 
         $this->post('/campaigns-pause/' . $campaign->id);
         $this->post('/campaigns-resume/' . $campaign->id);
         $this->artisan('campaigns:dispatch-postbacks');
-        Queue::assertPushed(SendLeadPostback::class, 2);
-
-        $this->assertSame(0.0, (new Campaign(['postback_frequency' => 'minute', 'postback_count' => 2]))->startingDispatchCredit());
+        $this->assertGreaterThan($queued, $campaign->leads()->where('postback_status', 'queued')->count());
     }
 
     public function test_dispatcher_respects_start_and_end(): void
@@ -304,8 +363,8 @@ class CampaignPostbackSchedulingTest extends TestCase
         $this->actingAs(User::factory()->create())->get('/campaigns')
             ->assertOk()
             ->assertSeeInOrder(['Leads restantes:', '1', 'Envios últimas 24h:', '1', 'Último envio:', '31/10/2026 11:30'])
-            ->assertSee('120 por hora')
-            ->assertSeeText('Faixa diária: 08:00 às 10:00')
+            ->assertSee('Faixa diária:')
+            ->assertSee('08:00 às 10:00: 120 por hora')
             ->assertSee('fora do horário agora')
             ->assertSee('Pausar');
     }

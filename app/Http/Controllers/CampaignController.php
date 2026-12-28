@@ -8,6 +8,7 @@ use Illuminate\Http\Request;
 use App\Jobs\ProcessLeadsBatch;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Storage;
+use Illuminate\Validation\Rule;
 
 class CampaignController extends Controller
 {
@@ -157,29 +158,47 @@ class CampaignController extends Controller
      */
     public function postbackCron(Request $request)
     {
+        // Com faixas, o ritmo vem de cada uma delas
+        $hasWindows = collect($request->input('daily_windows'))
+            ->contains(fn ($w) => !empty($w['start']) || !empty($w['end']));
+
         $request->validate([
             'campaign_id' => 'required|exists:campaigns,id',
-            'postback_frequency' => 'required|in:minute,hour',
-            'postback_count' => 'required|integer|min:1|max:10000',
+            'postback_frequency' => [Rule::requiredIf(!$hasWindows), 'nullable', 'in:minute,hour'],
+            'postback_count' => [Rule::requiredIf(!$hasWindows), 'nullable', 'integer', 'min:1', 'max:10000'],
             'starts_at' => 'nullable|date',
             'ends_at' => 'nullable|date',
             'daily_windows' => 'nullable|array|max:10',
             'daily_windows.*' => 'array',
             'daily_windows.*.start' => 'nullable|required_with:daily_windows.*.end|date_format:H:i',
             'daily_windows.*.end' => 'nullable|required_with:daily_windows.*.start|date_format:H:i|different:daily_windows.*.start',
+            'daily_windows.*.count' => 'nullable|required_with:daily_windows.*.start|integer|min:1|max:10000',
+            'daily_windows.*.frequency' => 'nullable|required_with:daily_windows.*.start|in:minute,hour',
         ], [
+            'postback_count.required' => 'Informe o número de postbacks.',
             'daily_windows.max' => 'Use no máximo 10 faixas.',
             'daily_windows.*.start.required_with' => 'Informe os dois horários de cada faixa.',
             'daily_windows.*.end.required_with' => 'Informe os dois horários de cada faixa.',
             'daily_windows.*.end.different' => 'Em cada faixa, o horário final precisa ser diferente do inicial.',
+            'daily_windows.*.count.*' => 'Informe em cada faixa quantos postbacks enviar, de 1 a 10000.',
+            'daily_windows.*.frequency.*' => 'Escolha em cada faixa se o ritmo é por minuto ou por hora.',
         ]);
 
         $dailyWindows = collect($request->input('daily_windows', []))
             ->filter(fn ($w) => !empty($w['start']) && !empty($w['end']))
-            ->map(fn ($w) => ['start' => $w['start'], 'end' => $w['end']])
+            ->map(fn ($w) => [
+                'start' => $w['start'],
+                'end' => $w['end'],
+                'count' => (int) $w['count'],
+                'frequency' => $w['frequency'],
+            ])
             ->sortBy('start')
             ->values()
             ->all();
+
+        if ($this->dailyWindowsOverlap($dailyWindows)) {
+            return back()->withErrors(['daily_windows' => 'As faixas não podem ter horários em comum.'])->withInput();
+        }
 
         $timezone = config('app.display_timezone');
         $startsAt = $request->filled('starts_at') ? Carbon::parse($request->starts_at, $timezone)->utc() : null;
@@ -193,16 +212,16 @@ class CampaignController extends Controller
             return back()->withErrors(['campaign_id' => 'Todos os leads desta campanha já receberam o postback.'])->withInput();
         }
 
+        if (!$dailyWindows) {
+            $campaign->fill($request->only('postback_frequency', 'postback_count'));
+        }
         $campaign->fill([
-            'postback_frequency' => $request->postback_frequency,
-            'postback_count' => $request->postback_count,
             'starts_at' => $startsAt,
             'ends_at' => $endsAt,
             'daily_windows' => $dailyWindows ?: null,
             'sendState' => $startsAt?->isFuture() ? Campaign::SCHEDULED : Campaign::SENDING,
-        ]);
-        $campaign->dispatch_credit = $campaign->startingDispatchCredit();
-        $campaign->save();
+            'dispatch_credit' => Campaign::STARTING_CREDIT,
+        ])->save();
 
         return redirect()->route('campaigns.index')
             ->with('message', $campaign->sendState === Campaign::SCHEDULED ? 'Envio agendado.' : 'Envio iniciado.');
@@ -222,11 +241,31 @@ class CampaignController extends Controller
         if ($campaign->sendState === Campaign::PAUSED) {
             $campaign->update([
                 'sendState' => $campaign->starts_at?->isFuture() ? Campaign::SCHEDULED : Campaign::SENDING,
-                'dispatch_credit' => $campaign->startingDispatchCredit(),
+                'dispatch_credit' => Campaign::STARTING_CREDIT,
             ]);
         }
 
         return redirect()->route('campaigns.index')->with('message', 'Envio retomado.');
+    }
+
+    /**
+     * Espera as faixas ordenadas pelo início. A última pode passar da meia-noite e alcançar a primeira.
+     */
+    private function dailyWindowsOverlap(array $windows): bool
+    {
+        foreach ($windows as $i => $window) {
+            $next = $windows[$i + 1] ?? null;
+            $crossesMidnight = $window['end'] < $window['start'];
+
+            if ($next && ($crossesMidnight || $next['start'] < $window['end'])) {
+                return true;
+            }
+            if (!$next && $i > 0 && $crossesMidnight && $window['end'] > $windows[0]['start']) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**

@@ -31,16 +31,15 @@ class DispatchPostbacks extends Command
                 return;
             }
 
-            // Fora da faixa diária não acumula crédito, para não disparar em rajada quando a faixa abrir
             if (!$campaign->withinDailyWindow($now)) {
                 return;
             }
 
-            $perMinute = $campaign->postbacksPerMinute();
-            $credit = $campaign->dispatch_credit + $perMinute;
+            $perMinute = $campaign->postbacksPerMinute($now);
+            $drawn = max((int) $campaign->dispatch_credit, $this->drawQuantity($perMinute));
             $queued = $campaign->leads()->where('postback_status', 'queued')->count();
             // Se os workers não estiverem dando conta do ritmo, espera a fila baixar em vez de acumular
-            $quota = min((int) floor($credit), max(0, (int) ceil($perMinute * 2) + 10 - $queued));
+            $quota = min($drawn, max(0, (int) ceil($perMinute * 2) + 10 - $queued));
 
             $leadIds = $campaign->leads()->where('postback_status', 'pending')->orderBy('id')->limit($quota)->pluck('id');
 
@@ -50,14 +49,27 @@ class DispatchPostbacks extends Command
             }
 
             Lead::whereIn('id', $leadIds)->update(['postback_status' => 'queued', 'queued_at' => $now]);
-            $campaign->update([
-                'sendState' => Campaign::SENDING,
-                'dispatch_credit' => min($credit - $leadIds->count(), max(1, $perMinute)),
-            ]);
+            $campaign->update(['sendState' => Campaign::SENDING, 'dispatch_credit' => 0]);
 
             foreach ($leadIds as $leadId) {
                 SendLeadPostback::dispatch($leadId, $campaign->id)->delay($now->copy()->addSeconds(random_int(0, 59)));
             }
         });
+    }
+
+    /**
+     * Sorteia quantos postbacks saem neste minuto (Poisson): varia de um minuto para o outro e mantém o ritmo na média.
+     */
+    private function drawQuantity(float $perMinute): int
+    {
+        $quantity = -1;
+        $elapsed = 0.0;
+
+        do {
+            $quantity++;
+            $elapsed -= log(random_int(1, PHP_INT_MAX) / PHP_INT_MAX);
+        } while ($elapsed < $perMinute);
+
+        return $quantity;
     }
 }
